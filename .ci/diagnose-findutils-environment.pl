@@ -10,6 +10,8 @@ my $logdir = $ARGV[0] // 'findutils-environment';
 my $bindir = abs_path($ARGV[1] // '/usr/bin');
 my $systemroot = $ENV{SYSTEMROOT} // $ENV{SystemRoot}
 	or die "SYSTEMROOT is not set\n";
+my $msystem = $ENV{MSYSTEM} // die "MSYSTEM is not set\n";
+my $path = $ENV{PATH} // die "PATH is not set\n";
 my $cmd = "$systemroot\\System32\\cmd.exe";
 my $timeout = '/usr/bin/timeout.exe';
 my $cargo = 'CARGO_REGISTRIES_GITCLIENT_DEPENDENCIES_TOKEN';
@@ -21,6 +23,7 @@ print {$input} "probe\0";
 close $input or die "close input: $!\n";
 chdir "$logdir/probe-directory" or die "chdir: $!\n";
 $| = 1;
+print "Reproducer MSYSTEM=$msystem; PATH value bytes=", length($path), "\n";
 
 my $probe = <<'PERL';
 use bytes;
@@ -39,8 +42,8 @@ sub environment_size {
 
 sub synthetic_environment {
 	my ($total, $count, $cargo_size, $system_size) = @_;
-	my %env = (PATH => '/usr/bin', SYSTEMROOT => $systemroot,
-		WINDIR => $systemroot, MSYSTEM => 'MSYS',
+	my %env = (PATH => $path, SYSTEMROOT => $systemroot,
+		WINDIR => $systemroot, MSYSTEM => $msystem,
 		LC_ALL => 'C', MSYS2_ARG_CONV_EXCL => '*');
 	$env{$cargo} = 'x' x $cargo_size if $cargo_size;
 	$env{$system} = 'x' x $system_size if $system_size;
