@@ -1,0 +1,6 @@
+[submodule "findutils-investigation"]
+	path = sources/findutils
+	url = https://git.savannah.gnu.org/git/findutils.git
+[submodule "runtime-investigation"]
+	path = sources/msys2-runtime
+	url = https://github.com/git-for-windows/msys2-runtime.git
