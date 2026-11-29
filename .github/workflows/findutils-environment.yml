@@ -1,0 +1,156 @@
+name: Investigate findutils environment limits
+
+on:
+  push:
+    branches: [diagnose-findutils-environment]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  investigate:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch complete pinned source checkouts
+        shell: pwsh
+        run: git submodule update --init --recursive
+      - name: Fetch Microsoft Git release source
+        uses: actions/checkout@v7
+        with:
+          repository: microsoft/git
+          ref: a188f85508df12c63889836d7ad4294b076b7218
+          path: sources/microsoft-git
+          persist-credentials: false
+      - uses: git-for-windows/setup-git-for-windows-sdk@v2
+        with:
+          flavor: full
+          path: ${{ github.workspace }}\sdk
+      - name: Install build prerequisites with SDK Pacman
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          exec </dev/null
+          mkdir -p diagnostics
+          {
+            deps=(
+              gcc make git perl cocom bison m4 gperf autoconf automake libtool
+              gettext-devel libiconv-devel texinfo texinfo-tex wget xz
+              dejagnu zlib-devel libzstd-devel mingw-w64-cross-crt
+              mingw-w64-cross-gcc mingw-w64-cross-zlib xmlto docbook-xsl
+            )
+            missing=$(/usr/bin/pacman -T "${deps[@]}" || :)
+            if test -n "$missing"
+            then
+              /usr/bin/pacman -S --needed --noconfirm $missing
+            fi
+            git submodule status --recursive
+            /usr/bin/pacman -Q findutils msys2-runtime gcc
+          } 2>&1 | tee diagnostics/setup.log
+      - name: Build pinned runtime from a UCRT64 start
+        id: runtime_build
+        env:
+          MSYSTEM: UCRT64
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          . /etc/msystem
+          export PATH=/ucrt64/bin:/usr/bin:$PATH
+          cd sources/msys2-runtime
+          sh ../../.build-msys2-runtime.sh </dev/null 2>&1 |
+            tee ../../diagnostics/runtime-build.log
+      - name: Build pinned findutils with the MSYS compiler
+        id: findutils_build
+        env:
+          MSYSTEM: MSYS
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          unset ACLOCAL_PATH MSYSTEM_PREFIX
+          export PATH=/usr/bin:/ucrt64/bin:$PATH
+          cd sources/findutils
+          {
+            test "$(command -v gcc)" = /usr/bin/gcc
+            gcc -dumpmachine
+            GNULIB_TOOL_IMPL=sh ./bootstrap \
+              --gnulib-srcdir=gnulib --no-git --skip-po \
+              --no-bootstrap-sync
+            ./configure \
+              --build="$(gcc -dumpmachine)" \
+              --prefix="$PWD/.install" \
+              --without-libiconv-prefix --without-libintl-prefix \
+              DEFAULT_ARG_SIZE='(32u*1024)'
+            make -j8
+            make install
+            /usr/bin/objdump -p .install/bin/xargs.exe
+          } </dev/null 2>&1 | tee ../../diagnostics/findutils-build.log
+      - name: Reproduce with built findutils under UCRT64
+        id: reproduce
+        continue-on-error: true
+        env:
+          MSYSTEM: UCRT64
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          . /etc/msystem
+          export PATH=/ucrt64/bin:/usr/bin:$PATH
+          /usr/bin/perl .ci/diagnose-findutils-environment.pl \
+            diagnostics/baseline sources/findutils/.install/bin \
+            </dev/null 2>&1 | tee diagnostics/baseline.log
+      - name: Install Copilot CLI
+        id: copilot_setup
+        if: steps.reproduce.outcome == 'failure'
+        shell: pwsh
+        run: npm.cmd install --global @github/copilot
+      - name: Investigate and verify a proper source fix
+        id: copilot
+        if: >-
+          !cancelled() && steps.reproduce.outcome == 'failure' &&
+          steps.copilot_setup.outcome == 'success'
+        timeout-minutes: 180
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          MSYSTEM: UCRT64
+        shell: pwsh
+        run: |
+          $null | copilot.cmd `
+            -p 'Follow @.github\copilot-prompts\findutils-environment.md.' `
+            --model claude-opus-5.5 --reasoning-effort max `
+            --context long_context --yolo `
+            2>&1 | Tee-Object diagnostics\copilot.log
+          exit $LASTEXITCODE
+      - name: Independently rerun the unchanged reproducer
+        if: steps.copilot.outcome == 'success'
+        env:
+          MSYSTEM: UCRT64
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          . /etc/msystem
+          export PATH=/ucrt64/bin:/usr/bin:$PATH
+          /usr/bin/perl .ci/diagnose-findutils-environment.pl \
+            diagnostics/final sources/findutils/.install/bin \
+            </dev/null 2>&1 | tee diagnostics/final.log
+      - name: Preserve source diffs and Copilot session records
+        if: always()
+        shell: bash --noprofile --norc -eo pipefail {0}
+        run: |
+          mkdir -p diagnostics
+          git -C sources/findutils diff >diagnostics/findutils.patch
+          git -C sources/msys2-runtime diff >diagnostics/runtime.patch
+          git -C sources/microsoft-git diff \
+            >diagnostics/release-workaround.patch
+          if test -d "$HOME/.copilot/session-state"
+          then
+            tar czf diagnostics/copilot-session.tar.gz \
+              -C "$HOME/.copilot" session-state
+          fi
+      - name: Upload investigation artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: findutils-environment-investigation
+          include-hidden-files: true
+          path: |
+            diagnostics/
+            sources/findutils/.install/bin/
+            sources/msys2-runtime/**/new-msys-2.0.dll

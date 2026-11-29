@@ -3,8 +3,10 @@
 ## Goal and scope
 
 Find and xargs reject environments in which small MSYS and native children
-can execute. The goal is a proper source correction, not environment
-reduction, assertion suppression, or an arbitrary increase of `ARG_MAX`.
+can execute. The main goal is a proper source correction, not assertion
+suppression or an arbitrary increase of `ARG_MAX`. A narrowly scoped,
+one-off environment reduction may also be presented to unblock the
+release, but must be labeled a workaround and evaluated separately.
 No product fix has yet been selected.
 
 Build findutils and the runtime with `MSYSTEM=MSYS` and `/usr/bin` before
@@ -186,7 +188,8 @@ and libzstd-devel 1.5.7-1.
 
 Use Pacman inside the Git SDK for missing build prerequisites, not a
 different Windows/WSL toolchain. Bootstrap additionally required
-texinfo-tex and wget. DejaGnu is needed for the GNU test suite.
+texinfo-tex and wget; generated thread-creators.h additionally needed
+gperf. DejaGnu is needed for the GNU test suite.
 Gnulib's Python path handling failed locally; its documented shell
 implementation is selected for bootstrap (`gnulib/gnulib-tool:19-31`).
 
@@ -203,10 +206,19 @@ GNULIB_TOOL_IMPL=sh ./bootstrap \
   --without-libiconv-prefix --without-libintl-prefix \
   DEFAULT_ARG_SIZE='(32u*1024)'
 make -j8
+make install
 ```
 
-Local bootstrap is still running; final configure/build/import proof
-must be recorded before this is described as a proven findutils build.
+This sequence completed successfully locally. Both installed programs
+ran under UCRT64 and reported `4.11.0.30-71d15`. The xargs PE import table
+contains `msys-2.0.dll` and `msys-intl-8.dll`, confirming an MSYS program,
+not a native MinGW build. Complete logs were retained for bootstrap,
+configure, make, installation, and binary/import proof.
+
+The local installation emitted install-info documentation-registration
+warnings for the Windows-form prefix, but returned success and installed
+working binaries. That is not an execution-limit fix or a reason to
+weaken the reproducer.
 
 ## Prior art
 
