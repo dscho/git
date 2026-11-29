@@ -25,6 +25,14 @@ GNU release v4.11.0 is commit
 installed SDK's commit reported by uname. Fetch submodules recursively:
 findutils also needs its pinned gnulib checkout.
 
+The first public run, 46286438676, failed before Copilot because Savannah
+repeatedly returned HTTP 500 while cloning gnulib. The exact gnulib pin
+`a575239e473656fd0c055a228963bdb48bd0c2cb` was verified fetchable from
+https://github.com/coreutils/gnulib
+CI uses that mirror through a command-scoped URL rewrite. Canonical URLs,
+source pins, and code are unchanged. The proposed findutils GitHub mirror
+lacked its pinned commit and was not used.
+
 ## Release evidence
 
 The diagnostic commit is:

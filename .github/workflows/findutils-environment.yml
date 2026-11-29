@@ -18,7 +18,11 @@ jobs:
           persist-credentials: false
       - name: Fetch complete pinned source checkouts
         shell: pwsh
-        run: git submodule update --init --recursive
+        run: |
+          $replacement = 'url.https://github.com/coreutils/gnulib.git.insteadOf'
+          $original = 'https://git.savannah.gnu.org/git/gnulib.git'
+          git -c "$replacement=$original" submodule update --init --recursive
+          exit $LASTEXITCODE
       - name: Fetch Microsoft Git release source
         uses: actions/checkout@v7
         with:
@@ -135,10 +139,15 @@ jobs:
         shell: bash --noprofile --norc -eo pipefail {0}
         run: |
           mkdir -p diagnostics
-          git -C sources/findutils diff >diagnostics/findutils.patch
-          git -C sources/msys2-runtime diff >diagnostics/runtime.patch
-          git -C sources/microsoft-git diff \
-            >diagnostics/release-workaround.patch
+          save_diff () {
+            if test -e "$1/.git"
+            then
+              git -C "$1" diff >"$2"
+            fi
+          }
+          save_diff sources/findutils diagnostics/findutils.patch
+          save_diff sources/msys2-runtime diagnostics/runtime.patch
+          save_diff sources/microsoft-git diagnostics/release-workaround.patch
           if test -d "$HOME/.copilot/session-state"
           then
             tar czf diagnostics/copilot-session.tar.gz \
