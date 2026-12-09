@@ -419,17 +419,22 @@ static void inflate_request(const char *prog_name, int out, int buffer_input, ss
 			die("request ended in the middle of the gzip stream");
 		stream.avail_in = n;
 
-		while (0 < stream.avail_in) {
+		while (1) {
 			int ret;
 
 			stream.next_out = out_buf;
 			stream.avail_out = sizeof(out_buf);
 
 			ret = git_inflate(&stream, Z_NO_FLUSH);
+			/*
+			 * Consuming all input does not mean all output has
+			 * been delivered. Read again only once inflate stalls.
+			 */
+			if (ret == Z_BUF_ERROR && !stream.avail_in)
+				break;
 			if (ret != Z_OK && ret != Z_STREAM_END)
 				die("zlib error inflating request, result %d", ret);
 
-			n = stream.total_out - cnt;
 			write_to_child(out, out_buf, stream.total_out - cnt, prog_name);
 			cnt = stream.total_out;
 
