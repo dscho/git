@@ -11,6 +11,9 @@ typedef struct git_zstream {
 	size_t total_out;
 	unsigned char *next_in;
 	unsigned char *next_out;
+#ifdef HAVE_SIROCCO
+	void *sirocco;
+#endif
 } git_zstream;
 
 void git_inflate_init(git_zstream *);

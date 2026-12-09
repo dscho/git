@@ -5,6 +5,57 @@
 #include "git-compat-util.h"
 #include "git-zlib.h"
 
+#ifdef HAVE_SIROCCO
+void *git_sirocco_inflate_new(int gzip);
+int git_sirocco_inflate(void *strm, const unsigned char *next_in,
+			size_t avail_in, unsigned char *next_out,
+			size_t avail_out, int flush, size_t *consumed,
+			size_t *produced, const char **msg);
+void git_sirocco_inflate_free(void *strm);
+void *git_sirocco_deflate_new(int level, int raw);
+int git_sirocco_deflate(void *strm, const unsigned char *next_in,
+			size_t avail_in, unsigned char *next_out,
+			size_t avail_out, int flush, size_t *consumed,
+			size_t *produced);
+size_t git_sirocco_deflate_bound(const void *strm, size_t len);
+int git_sirocco_deflate_end(void *strm);
+
+static void sirocco_post_call(git_zstream *s, size_t consumed,
+			      size_t produced, const char *msg)
+{
+	s->next_in += consumed;
+	s->avail_in -= consumed;
+	s->total_in += consumed;
+	s->next_out += produced;
+	s->avail_out -= produced;
+	s->total_out += produced;
+	s->z.msg = (char *)msg;
+}
+
+static int sirocco_inflate(git_zstream *s, int flush)
+{
+	size_t consumed, produced;
+	const char *msg = NULL;
+	int status = git_sirocco_inflate(s->sirocco, s->next_in, s->avail_in,
+					 s->next_out, s->avail_out, flush,
+					 &consumed, &produced, &msg);
+
+	sirocco_post_call(s, consumed, produced, msg);
+	return status;
+}
+
+static int sirocco_deflate(git_zstream *s, int flush)
+{
+	size_t consumed, produced;
+	int status = git_sirocco_deflate(s->sirocco, s->next_in, s->avail_in,
+					 s->next_out, s->avail_out, flush,
+					 &consumed, &produced);
+
+	sirocco_post_call(s, consumed, produced, NULL);
+	return status;
+}
+#endif
+
 static const char *zerr_to_string(int status)
 {
 	switch (status) {
@@ -84,6 +135,11 @@ void git_inflate_init(git_zstream *strm)
 {
 	int status;
 
+#ifdef HAVE_SIROCCO
+	strm->sirocco = git_sirocco_inflate_new(0);
+	if (strm->sirocco)
+		return;
+#endif
 	zlib_pre_call(strm);
 	status = inflateInit(&strm->z);
 	zlib_post_call(strm, status);
@@ -102,6 +158,11 @@ void git_inflate_init_gzip_only(git_zstream *strm)
 	const int windowBits = 15 + 16;
 	int status;
 
+#ifdef HAVE_SIROCCO
+	strm->sirocco = git_sirocco_inflate_new(1);
+	if (strm->sirocco)
+		return;
+#endif
 	zlib_pre_call(strm);
 	status = inflateInit2(&strm->z, windowBits);
 	zlib_post_call(strm, status);
@@ -115,6 +176,13 @@ void git_inflate_end(git_zstream *strm)
 {
 	int status;
 
+#ifdef HAVE_SIROCCO
+	if (strm->sirocco) {
+		git_sirocco_inflate_free(strm->sirocco);
+		strm->sirocco = NULL;
+		return;
+	}
+#endif
 	zlib_pre_call(strm);
 	status = inflateEnd(&strm->z);
 	zlib_post_call(strm, status);
@@ -128,6 +196,11 @@ int git_inflate(git_zstream *strm, int flush)
 {
 	int status;
 
+#ifdef HAVE_SIROCCO
+	if (strm->sirocco)
+		status = sirocco_inflate(strm, flush);
+	else
+#endif
 	for (;;) {
 		zlib_pre_call(strm);
 		/* Never say Z_FINISH unless we are feeding everything */
@@ -164,6 +237,10 @@ int git_inflate(git_zstream *strm, int flush)
 
 size_t git_deflate_bound(git_zstream *strm, size_t size)
 {
+#ifdef HAVE_SIROCCO
+	if (strm->sirocco)
+		return git_sirocco_deflate_bound(strm->sirocco, size);
+#endif
 #if SIZE_MAX > ULONG_MAX
 	if (size > maximum_unsigned_value_of_type(uLong))
 		/*
@@ -184,6 +261,11 @@ void git_deflate_init(git_zstream *strm, int level)
 	int status;
 
 	memset(strm, 0, sizeof(*strm));
+#ifdef HAVE_SIROCCO
+	strm->sirocco = git_sirocco_deflate_new(level, 0);
+	if (strm->sirocco)
+		return;
+#endif
 	zlib_pre_call(strm);
 	status = deflateInit(&strm->z, level);
 	zlib_post_call(strm, status);
@@ -220,6 +302,12 @@ void git_deflate_init_gzip(git_zstream *strm, int level)
 
 void git_deflate_init_raw(git_zstream *strm, int level)
 {
+#ifdef HAVE_SIROCCO
+	memset(strm, 0, sizeof(*strm));
+	strm->sirocco = git_sirocco_deflate_new(level, 1);
+	if (strm->sirocco)
+		return;
+#endif
 	/*
 	 * Use default 15 bits, negate the value to get raw compressed
 	 * data without zlib header and trailer.
@@ -231,6 +319,13 @@ int git_deflate_abort(git_zstream *strm)
 {
 	int status;
 
+#ifdef HAVE_SIROCCO
+	if (strm->sirocco) {
+		status = git_sirocco_deflate_end(strm->sirocco);
+		strm->sirocco = NULL;
+		return status;
+	}
+#endif
 	zlib_pre_call(strm);
 	status = deflateEnd(&strm->z);
 	zlib_post_call(strm, status);
@@ -251,6 +346,13 @@ int git_deflate_end_gently(git_zstream *strm)
 {
 	int status;
 
+#ifdef HAVE_SIROCCO
+	if (strm->sirocco) {
+		status = git_sirocco_deflate_end(strm->sirocco);
+		strm->sirocco = NULL;
+		return status;
+	}
+#endif
 	zlib_pre_call(strm);
 	status = deflateEnd(&strm->z);
 	zlib_post_call(strm, status);
@@ -261,6 +363,11 @@ int git_deflate(git_zstream *strm, int flush)
 {
 	int status;
 
+#ifdef HAVE_SIROCCO
+	if (strm->sirocco)
+		status = sirocco_deflate(strm, flush);
+	else
+#endif
 	for (;;) {
 		zlib_pre_call(strm);
 

@@ -194,6 +194,10 @@ include shared.mak
 # Define NO_DEFLATE_BOUND if your zlib does not have deflateBound. Define
 # ZLIB_NG if you want to use zlib-ng instead of zlib.
 #
+# Define SIROCCO to inflate and deflate zlib streams with the sirocco Rust
+# crate instead. zlib is still used for gzip compression, checksums and
+# reftable. This requires Rust 1.89 or newer.
+#
 # Define NO_NORETURN if using buggy versions of gcc 4.6+ and profile feedback,
 # as the compiler can crash (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=49299)
 #
@@ -1892,6 +1896,18 @@ else
 		EXTLIBS += $(call libpath_template,$(ZLIB_PATH)/$(lib))
         endif
 	EXTLIBS += -lz
+endif
+
+ifdef SIROCCO
+ifdef NO_RUST
+$(error SIROCCO requires Rust support)
+endif
+	BASIC_CFLAGS += -DHAVE_SIROCCO
+	CARGO_ARGS += --features sirocco
+	RUST_SOURCES += src/sirocco.rs
+ifeq ($(uname_S),MINGW)
+	EXTLIBS += -luserenv -lsynchronization
+endif
 endif
 
 ifndef NO_OPENSSL
