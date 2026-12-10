@@ -237,9 +237,11 @@ pub struct Deflate {
     done: bool,
 }
 
+type DeflateBuffers = (Box<[u16]>, Vec<u8>);
+
 thread_local! {
     /// A released deflate stream's tables and buffer, for reuse.
-    static SPARE_DEFLATE: RefCell<Option<(Box<[u16]>, Vec<u8>)>> = RefCell::new(None);
+    static SPARE_DEFLATE: RefCell<Option<DeflateBuffers>> = RefCell::new(None);
 }
 
 impl Deflate {
