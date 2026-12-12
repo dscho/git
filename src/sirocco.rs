@@ -3,6 +3,7 @@ use sirocco::inflate::{Decoder, Error};
 use sirocco::Format;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::os::raw::{c_char, c_int};
 use std::slice;
 
@@ -30,31 +31,34 @@ unsafe fn input<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-unsafe fn output<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
+unsafe fn output<'a>(ptr: *mut u8, len: usize) -> &'a mut [MaybeUninit<u8>] {
     if len == 0 {
         &mut []
     } else {
-        slice::from_raw_parts_mut(ptr, len)
+        slice::from_raw_parts_mut(ptr.cast(), len)
     }
+}
+
+fn copy_output(out: &mut [MaybeUninit<u8>], bytes: &[u8]) {
+    let dest = out[..bytes.len()].as_mut_ptr().cast();
+    // The Rust buffer and the caller's output are disjoint, and the
+    // destination need not be initialized.
+    unsafe { bytes.as_ptr().copy_to_nonoverlapping(dest, bytes.len()) };
 }
 
 /// An inflate stream.
 ///
 /// sirocco decodes into a buffer that must start with the stream's earlier
 /// output, whereas zlib's callers may pass unrelated buffers in each call.
-/// A stream that ends within the first call is decoded straight into the
-/// caller's buffer; any other stream is decoded into `buf` and copied out.
+/// Decode into `buf` to retain the history across calls, but limit each
+/// decode to the space the caller has left.
 ///
 /// Git inflates hundreds of thousands of small objects, so released streams
 /// are kept for reuse (see `SPARE_INFLATE`) rather than set up from scratch.
 pub struct Inflate {
     decoder: Decoder,
     buf: Vec<u8>,
-    /// The stream spans calls, and its history is in `buf`.
-    spanning: bool,
-    /// Bytes in `buf` decoded but not yet copied to the caller.
-    pending_start: usize,
-    pending_end: usize,
+    pos: usize,
     done: bool,
 }
 
@@ -67,48 +71,32 @@ impl Inflate {
     fn run(
         &mut self,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         consumed: &mut usize,
         produced: &mut usize,
     ) -> Result<(), Error> {
-        if !self.spanning && !self.done && !out.is_empty() {
-            let p = self.decoder.decompress(input, out, false)?;
-            *consumed = p.consumed;
-            *produced = p.output.len();
-            if p.done {
-                self.done = true;
-                return Ok(());
-            }
-            self.spanning = true;
-            if self.buf.len() < BUF_LEN.max(*produced) {
-                self.buf = vec![0; BUF_LEN.max(*produced)];
-            }
-            self.buf[..*produced].copy_from_slice(&out[..*produced]);
-            self.pending_start = *produced;
-            self.pending_end = *produced;
+        if self.done {
+            return Ok(());
         }
         loop {
-            let n = (self.pending_end - self.pending_start).min(out.len() - *produced);
-            out[*produced..*produced + n]
-                .copy_from_slice(&self.buf[self.pending_start..self.pending_start + n]);
-            *produced += n;
-            self.pending_start += n;
-            if self.done || self.pending_start < self.pending_end {
-                return Ok(());
+            if self.pos == self.buf.len() && *produced < out.len() {
+                self.pos -= self.decoder.make_room(&mut self.buf);
             }
-            if self.pending_end == self.buf.len() {
-                let dropped = self.decoder.make_room(&mut self.buf);
-                self.pending_start -= dropped;
-                self.pending_end -= dropped;
-            }
-            let p = self
+            let end = self.pos + (out.len() - *produced).min(self.buf.len() - self.pos);
+            let p = match self
                 .decoder
-                .decompress(&input[*consumed..], &mut self.buf, false)?;
-            let (used, len, done, full) = (p.consumed, p.output.len(), p.done, p.full);
-            *consumed += used;
-            self.pending_end += len;
-            self.done = done;
-            if !done && !full {
+                .decompress(&input[*consumed..], &mut self.buf[..end], false)
+            {
+                Ok(p) => p,
+                Err(Error::BufferFull) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            copy_output(&mut out[*produced..], p.output);
+            *consumed += p.consumed;
+            *produced += p.output.len();
+            self.pos += p.output.len();
+            self.done = p.done;
+            if p.done || !p.full || *produced == out.len() {
                 return Ok(());
             }
         }
@@ -120,7 +108,6 @@ fn error_message(e: Error) -> &'static [u8] {
         Error::ChecksumMismatch => b"checksum mismatch in compressed data\0",
         Error::Truncated => b"compressed data ended early\0",
         Error::PresetDictionary => b"zlib stream needs a preset dictionary\0",
-        Error::BufferFull => b"the buffer has no room for the stream to go on\0",
         _ => b"invalid compressed data\0",
     }
 }
@@ -136,9 +123,7 @@ pub extern "C" fn git_sirocco_inflate_new(gzip: c_int) -> *mut c_void {
     let s = match spare {
         Some(mut s) => {
             s.decoder.reset();
-            s.spanning = false;
-            s.pending_start = 0;
-            s.pending_end = 0;
+            s.pos = 0;
             s.done = false;
             s
         }
@@ -148,10 +133,8 @@ pub extern "C" fn git_sirocco_inflate_new(gzip: c_int) -> *mut c_void {
             } else {
                 Format::Zlib
             }),
-            buf: Vec::new(),
-            spanning: false,
-            pending_start: 0,
-            pending_end: 0,
+            buf: vec![0; BUF_LEN],
+            pos: 0,
             done: false,
         }),
     };
@@ -193,7 +176,7 @@ pub unsafe extern "C" fn git_sirocco_inflate(
                 Z_DATA_ERROR
             }
         }
-        Ok(()) if s.done && s.pending_start == s.pending_end => Z_STREAM_END,
+        Ok(()) if s.done => Z_STREAM_END,
         // As zlib, report no progress, or an unfinished Z_FINISH, as a
         // buffer error.
         Ok(()) if (*consumed == 0 && *produced == 0) || flush == Z_FINISH => Z_BUF_ERROR,
@@ -207,10 +190,7 @@ pub unsafe extern "C" fn git_sirocco_inflate(
 /// `strm` must come from `git_sirocco_inflate_new()` and not be used again.
 #[no_mangle]
 pub unsafe extern "C" fn git_sirocco_inflate_free(strm: *mut c_void) {
-    let mut s = Box::from_raw(strm.cast::<Inflate>());
-    if s.buf.len() > BUF_LEN {
-        s.buf = Vec::new();
-    }
+    let s = Box::from_raw(strm.cast::<Inflate>());
     let slot = (s.decoder.format() == Format::Gzip) as usize;
     let _ = SPARE_INFLATE.try_with(|spare| {
         spare.borrow_mut()[slot].get_or_insert(s);
@@ -221,9 +201,8 @@ pub unsafe extern "C" fn git_sirocco_inflate_free(strm: *mut c_void) {
 ///
 /// sirocco compresses from a buffer that must start with the stream's
 /// earlier input, whereas zlib's callers may pass unrelated buffers in each
-/// call. A stream compressed with `Z_FINISH` in its first call is compressed
-/// straight from the caller's buffer; any other stream's input is copied
-/// into `buf`.
+/// call. A stream that can finish in its first call is compressed straight
+/// from the caller's input; otherwise its input is copied into `buf`.
 ///
 /// As with `Inflate`, released tables and buffers are kept for reuse (see
 /// `SPARE_DEFLATE`).
@@ -231,13 +210,14 @@ pub struct Deflate {
     encoder: Encoder,
     format: Format,
     buf: Vec<u8>,
+    output: Vec<u8>,
     len: usize,
     started: bool,
     finishing: bool,
     done: bool,
 }
 
-type DeflateBuffers = (Box<[u16]>, Vec<u8>);
+type DeflateBuffers = (Box<[u16]>, Vec<u8>, Vec<u8>);
 
 thread_local! {
     /// A released deflate stream's tables and buffer, for reuse.
@@ -248,27 +228,32 @@ impl Deflate {
     fn run(
         &mut self,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         flush: Flush,
         consumed: &mut usize,
         produced: &mut usize,
     ) {
-        if self.done {
+        if self.done || out.is_empty() {
             return;
         }
-        if !self.started && flush == Flush::Finish {
+        let out_cap = out.len().min(BUF_LEN);
+        if self.output.len() < out_cap {
+            self.output.resize(out_cap, 0);
+        }
+        if !self.started
+            && flush == Flush::Finish
+            && compress_bound(self.format, input.len()) <= out_cap
+        {
             self.started = true;
             self.finishing = true;
-            let p = self.encoder.compress(input, out, Flush::Finish);
-            *consumed = input.len();
+            let p = self
+                .encoder
+                .compress(input, &mut self.output[..out_cap], flush);
+            assert!(p.done, "the output buffer was smaller than compress_bound");
+            copy_output(out, p.output);
+            *consumed = p.consumed;
             *produced = p.output.len();
-            if p.done {
-                self.done = true;
-            } else {
-                self.buf.clear();
-                self.buf.extend_from_slice(input);
-                self.len = input.len();
-            }
+            self.done = true;
             return;
         }
         self.started = true;
@@ -288,16 +273,18 @@ impl Deflate {
             if flush == Flush::Finish {
                 self.finishing = true;
             }
+            let cap = (out.len() - *produced).min(out_cap);
             let p = self
                 .encoder
-                .compress(&self.buf[..self.len], &mut out[*produced..], flush);
+                .compress(&self.buf[..self.len], &mut self.output[..cap], flush);
+            copy_output(&mut out[*produced..], p.output);
             let (used, len, done, full) = (p.consumed, p.output.len(), p.done, p.full);
             *produced += len;
             if done {
                 self.done = true;
                 return;
             }
-            if full || all_in || (n == 0 && used == 0 && len == 0) {
+            if *produced == out.len() || (all_in && !full) || (n == 0 && used == 0 && len == 0) {
                 return;
             }
         }
@@ -319,15 +306,22 @@ pub extern "C" fn git_sirocco_deflate_new(level: c_int, raw: c_int) -> *mut c_vo
     } else {
         Format::Zlib
     };
-    let (tables, buf) = SPARE_DEFLATE
+    let (tables, buf, output) = SPARE_DEFLATE
         .try_with(|slot| slot.borrow_mut().take())
         .ok()
         .flatten()
-        .unwrap_or_else(|| (vec![0; TABLES_LEN].into_boxed_slice(), Vec::new()));
+        .unwrap_or_else(|| {
+            (
+                vec![0; TABLES_LEN].into_boxed_slice(),
+                Vec::new(),
+                Vec::new(),
+            )
+        });
     Box::into_raw(Box::new(Deflate {
         encoder: Encoder::with_tables(format, level, tables),
         format,
         buf,
+        output,
         len: 0,
         started: false,
         finishing: false,
@@ -403,12 +397,7 @@ pub unsafe extern "C" fn git_sirocco_deflate_end(strm: *mut c_void) -> c_int {
     } else {
         Z_OK
     };
-    let buf = if s.buf.len() > BUF_LEN {
-        Vec::new()
-    } else {
-        s.buf
-    };
-    let spare = (s.encoder.into_tables(), buf);
+    let spare = (s.encoder.into_tables(), s.buf, s.output);
     let _ = SPARE_DEFLATE.try_with(|slot| {
         slot.borrow_mut().get_or_insert(spare);
     });
